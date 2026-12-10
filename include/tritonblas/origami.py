@@ -1,7 +1,10 @@
 from __future__ import annotations
 import itertools
 import torch
-import origami
+try:
+    import origami
+except ImportError:  # Allow importing tritonBLAS without ROCm / rocm-origami (e.g. on NVIDIA CUDA)
+    origami = None
 import math
 from math import ceil
 from typing import Optional
@@ -181,6 +184,11 @@ class OrigamiMatmulSelector:
         num_stages: int = 2,
     ):
         # Save tensor sizes
+        if origami is None:
+            raise RuntimeError(
+                "rocm-origami is not installed. Use AnalyticalMatmulSelector for NVIDIA CUDA "
+                "or non-ROCm platforms, or install rocm-origami on ROCm."
+            )
         self._m = m
         self._n = n
         self._k = k

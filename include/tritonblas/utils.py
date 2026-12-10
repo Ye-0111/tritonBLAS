@@ -58,7 +58,7 @@ def get_fp8_dtypes() -> Tuple[torch.dtype, torch.dtype]:
     """
     arch = get_arch()
 
-    if arch == "gfx950":
+    if arch == "gfx950" or getattr(torch.version, "hip", None) is None:
         if not TORCH_HAS_FP8E5B16_STD:
             raise RuntimeError(f"Architecture {arch} requires torch.float8_e5m2 but it's not available")
         if not TORCH_HAS_FP8E4B8_STD:

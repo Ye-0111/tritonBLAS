@@ -16,13 +16,18 @@ import os
 
 # Check environment variable to determine which persistent kernel to use
 _use_monolithic = os.environ.get('TBLAS_USE_MONOLITHIC', '').lower() in ('1', 'true', 'yes')
+PERSISTENT_IS_MONOLITHIC = _use_monolithic
 
 if _use_monolithic:
     # Use monolithic version (legacy implementation)
     from .persistent_gemm_monolithic import persistent_matmul
 else:
-    # Use composable stages version (default)
-    from .persistent_gemm import persistent_matmul
+    # Use composable stages version (default), falling back if Triton lacks _aggregate
+    try:
+        from .persistent_gemm import persistent_matmul
+    except ImportError:
+        from .persistent_gemm_monolithic import persistent_matmul
+        PERSISTENT_IS_MONOLITHIC = True
 
 # Work-stealing kernel (opt-in via work_stealing=True in matmul calls)
 from .persistent_gemm_work_stealing import ws_persistent_matmul

@@ -8,22 +8,41 @@ from torch.library import triton_op, wrap_triton
 from torch._subclasses.fake_tensor import is_fake
 import triton
 
-from .kernels import persistent_matmul, ws_persistent_matmul, streamk_matmul, ws_streamk_matmul
+from .kernels import (
+    PERSISTENT_IS_MONOLITHIC,
+    persistent_matmul,
+    ws_persistent_matmul,
+    streamk_matmul,
+    ws_streamk_matmul,
+)
 from .kernels.fp4_matmul import fp4_matmul
+from .analytical import AnalyticalMatmulSelector
+from .backend import build_launch_kwargs, default_selector_mode
 from .origami import OrigamiMatmulSelector
 from .config import MatmulConfig, EpilogueConfig, PrologueConfig, matmul_preamble, COUNTER_STRIDE
 
 
-
 _tensor_cache = {}
+_MAX_BLOCK_SIZE_DEFAULT = 65536
+_streamk_buffer_cache = {}
 
-current_device_index = torch.cuda.current_device()
-current_device = torch.cuda.get_device_properties(current_device_index)
-MAX_SMS = current_device.multi_processor_count
-MAX_BLOCK_SIZE = 65536
 
-_global_locks = torch.empty(MAX_SMS, device="cuda", dtype=torch.uint8)
-_global_P = torch.empty(MAX_SMS, MAX_BLOCK_SIZE, device="cuda", dtype=torch.float32)
+def _get_global_streamk_buffers(device: torch.device, grids: int, block_size: int):
+    """Lazily allocate and reuse global Stream-K lock and partial-sum buffers per device."""
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    cached = _streamk_buffer_cache.get(dev_idx)
+    if cached is not None:
+        locks_buf, p_buf = cached
+        if locks_buf.shape[0] >= grids and p_buf.shape[0] >= grids and p_buf.shape[1] >= block_size:
+            return locks_buf[:grids], p_buf[:grids, :block_size]
+
+    props = torch.cuda.get_device_properties(dev_idx)
+    cap_sms = max(int(props.multi_processor_count), int(grids))
+    cap_block = max(_MAX_BLOCK_SIZE_DEFAULT, int(block_size))
+    locks_buf = torch.empty(cap_sms, device=device, dtype=torch.uint8)
+    p_buf = torch.empty(cap_sms, cap_block, device=device, dtype=torch.float32)
+    _streamk_buffer_cache[dev_idx] = (locks_buf, p_buf)
+    return locks_buf[:grids], p_buf[:grids, :block_size]
 
 def _maybe_wrap(fn, probe_tensor):
     # Use wrap_triton only under torch.compile tracing; otherwise direct call
@@ -48,10 +67,22 @@ def _make_matmul_selector(
     device: torch.device,
     mx_block_size=0,
     streamk=False,
-    num_stages: int = 2,
+    num_stages: Optional[int] = None,
 ):
-    # Run Heuristic Results (Only if key has not been seen before)
-    return OrigamiMatmulSelector(
+    if default_selector_mode() == "origami":
+        return OrigamiMatmulSelector(
+            M,
+            N,
+            K,
+            a_dtype,
+            b_dtype,
+            c_dtype,
+            device,
+            mx_block_size=mx_block_size,
+            streamk=streamk,
+            num_stages=2 if num_stages is None else num_stages,
+        )
+    return AnalyticalMatmulSelector(
         M,
         N,
         K,
@@ -78,6 +109,7 @@ def persistent_matmul_lt(
     work_stealing: bool = False,
     epilogue_config: Optional[EpilogueConfig] = None,
     prologue_config: Optional[PrologueConfig] = None,
+    persistent_grid: bool = False,
 ):
     assert a.shape[1] == b.shape[0], "Incompatible Dimensions"
     M, K = a.shape
@@ -92,16 +124,23 @@ def persistent_matmul_lt(
     total_blocks_M = triton.cdiv(M, BLK_M)
     total_blocks_N = triton.cdiv(N, BLK_N)
     total_tiles = total_blocks_M * total_blocks_N
-    total_programs = total_tiles
+    total_programs = min(total_tiles, selector._N_CU) if persistent_grid else total_tiles
     even_k = K % BLK_K == 0
 
     num_stages = getattr(selector, "num_stages", 2)
-    num_warps = 8
-    waves_per_eu = 0
+    num_warps = getattr(selector, "num_warps", 8)
+    waves_per_eu = getattr(selector, "waves_per_eu", 0)
     mfmaInstrSize = 16
     kpack = 1
     CACHE_MODIFIER_A = None
     CACHE_MODIFIER_B = None
+    launch_kwargs = build_launch_kwargs(
+        num_stages=num_stages,
+        num_warps=num_warps,
+        waves_per_eu=waves_per_eu,
+        matrix_instr_nonkdim=mfmaInstrSize,
+        kpack=kpack,
+    )
 
     # Set chunk size to same area as L2 tiles.
     chunk_size = gsize_m * gsize_m
@@ -159,60 +198,86 @@ def persistent_matmul_lt(
             GLOBAL_TILES=0,
             USE_MASK=True,
             mask_ptr=config.mask,
-            num_stages=num_stages,
-            num_warps=num_warps,
-            waves_per_eu=waves_per_eu,
-            matrix_instr_nonkdim=mfmaInstrSize,
-            kpack=kpack,
+            **launch_kwargs,
         )
     else:
-        grids = total_tiles
+        grids = total_programs
 
-        (counter_ptr, counter_map_ptr), counter_kw = EpilogueConfig.resolve_launch_args(epilogue_config, M, N, BLK_M, BLK_N)
-        (wait_ptr, wait_expected_ptr), wait_kw = PrologueConfig.resolve_launch_args(prologue_config, M, N, BLK_M, BLK_N)
+        if PERSISTENT_IS_MONOLITHIC:
+            kk = _maybe_wrap(persistent_matmul, probe_tensor=a)[(grids,)](
+                a,
+                b,
+                c,
+                a_scale if quantized else None,
+                b_scale if quantized else None,
+                bias if bias is not None else None,
+                M,
+                N,
+                K,
+                a.stride(0),
+                b.stride(1),
+                c.stride(0),
+                c.stride(1),
+                bias.stride(0) if bias is not None else 0,
+                stride_ak=a.stride(1),
+                stride_bk=b.stride(0),
+                BLOCK_SIZE_M=BLK_M,
+                BLOCK_SIZE_N=BLK_N,
+                BLOCK_SIZE_K=BLK_K,
+                GROUP_SIZE_M=gsize_m,
+                NUM_SMS=total_programs,
+                NUM_XCDS=num_xcds,
+                CHUNK_SIZE=chunk_size,
+                BIAS=bias is not None,
+                EVEN_K=even_k,
+                CACHE_MODIFIER_A=CACHE_MODIFIER_A,
+                CACHE_MODIFIER_B=CACHE_MODIFIER_B,
+                QUANTIZED=quantized,
+                ALLOW_TF32=torch.backends.cuda.matmul.allow_tf32,
+                **launch_kwargs,
+            )
+        else:
+            (counter_ptr, counter_map_ptr), counter_kw = EpilogueConfig.resolve_launch_args(epilogue_config, M, N, BLK_M, BLK_N)
+            (wait_ptr, wait_expected_ptr), wait_kw = PrologueConfig.resolve_launch_args(prologue_config, M, N, BLK_M, BLK_N)
 
-        kk = _maybe_wrap(persistent_matmul, probe_tensor=a)[(grids,)](
-            a,
-            b,
-            c,
-            a_scale if quantized else None,
-            b_scale if quantized else None,
-            bias if bias is not None else None,
-            counter_ptr,
-            counter_map_ptr,
-            wait_ptr,
-            wait_expected_ptr,
-            M,
-            N,
-            K,
-            a.stride(0),
-            b.stride(1),
-            c.stride(0),
-            c.stride(1),
-            bias.stride(0) if bias is not None else 0,
-            stride_ak=a.stride(1),
-            stride_bk=b.stride(0),
-            BLOCK_SIZE_M=BLK_M,
-            BLOCK_SIZE_N=BLK_N,
-            BLOCK_SIZE_K=BLK_K,
-            GROUP_SIZE_M=gsize_m,
-            NUM_SMS=total_programs,
-            NUM_XCDS=num_xcds,
-            CHUNK_SIZE=chunk_size,
-            BIAS=bias is not None,
-            EVEN_K=even_k,
-            **counter_kw,
-            **wait_kw,
-            CACHE_MODIFIER_A=CACHE_MODIFIER_A,
-            CACHE_MODIFIER_B=CACHE_MODIFIER_B,
-            QUANTIZED=quantized,
-            num_stages=num_stages,
-            num_warps=num_warps,
-            waves_per_eu=waves_per_eu,
-            matrix_instr_nonkdim=mfmaInstrSize,
-            kpack=kpack,
-            ALLOW_TF32=torch.backends.cuda.matmul.allow_tf32,
-        )
+            kk = _maybe_wrap(persistent_matmul, probe_tensor=a)[(grids,)](
+                a,
+                b,
+                c,
+                a_scale if quantized else None,
+                b_scale if quantized else None,
+                bias if bias is not None else None,
+                counter_ptr,
+                counter_map_ptr,
+                wait_ptr,
+                wait_expected_ptr,
+                M,
+                N,
+                K,
+                a.stride(0),
+                b.stride(1),
+                c.stride(0),
+                c.stride(1),
+                bias.stride(0) if bias is not None else 0,
+                stride_ak=a.stride(1),
+                stride_bk=b.stride(0),
+                BLOCK_SIZE_M=BLK_M,
+                BLOCK_SIZE_N=BLK_N,
+                BLOCK_SIZE_K=BLK_K,
+                GROUP_SIZE_M=gsize_m,
+                NUM_SMS=total_programs,
+                NUM_XCDS=num_xcds,
+                CHUNK_SIZE=chunk_size,
+                BIAS=bias is not None,
+                EVEN_K=even_k,
+                **counter_kw,
+                **wait_kw,
+                CACHE_MODIFIER_A=CACHE_MODIFIER_A,
+                CACHE_MODIFIER_B=CACHE_MODIFIER_B,
+                QUANTIZED=quantized,
+                ALLOW_TF32=torch.backends.cuda.matmul.allow_tf32,
+                **launch_kwargs,
+            )
 
     return c
 
@@ -258,12 +323,19 @@ def streamk_matmul_lt(
         total_tiles_streamk = 0
 
     num_stages = getattr(selector, "num_stages", 2)
-    num_warps = 8
-    waves_per_eu = 0
+    num_warps = getattr(selector, "num_warps", 8)
+    waves_per_eu = getattr(selector, "waves_per_eu", 0)
     mfmaInstrSize = 16
     kpack = 1
     CACHE_MODIFIER_A = None
     CACHE_MODIFIER_B = None
+    launch_kwargs = build_launch_kwargs(
+        num_stages=num_stages,
+        num_warps=num_warps,
+        waves_per_eu=waves_per_eu,
+        matrix_instr_nonkdim=mfmaInstrSize,
+        kpack=kpack,
+    )
 
     if sk_grid is not None:
         total_programs_streamk = sk_grid
@@ -279,12 +351,7 @@ def streamk_matmul_lt(
             locks = torch.empty(grids, device=config.device, dtype=torch.uint8)
             P = torch.empty(grids, block_size, device=config.device, dtype=torch.float32)
     else:
-        if grids <= MAX_SMS and block_size <= MAX_BLOCK_SIZE:
-            locks = _global_locks[:grids]
-            P = _global_P[:grids, :block_size]
-        else:
-            locks = torch.empty(grids, device=a.device, dtype=torch.uint8)
-            P = torch.empty(grids, block_size, device=a.device, dtype=torch.float32)
+        locks, P = _get_global_streamk_buffers(a.device, grids, block_size)
 
     # Set chunk size to same area as L2 tiles.
     chunk_size = gsize_m * gsize_m
@@ -333,11 +400,7 @@ def streamk_matmul_lt(
             ALLOW_TF32=torch.backends.cuda.matmul.allow_tf32,
             GLOBAL_ATOMIC=config.global_atomic,
             mask_ptr=config.mask,
-            num_stages=num_stages,
-            num_warps=num_warps,
-            waves_per_eu=waves_per_eu,
-            matrix_instr_nonkdim=mfmaInstrSize,
-            kpack=kpack,
+            **launch_kwargs,
         )
     else:
         kk = _maybe_wrap(streamk_matmul, probe_tensor=a)[(grids,)](
@@ -373,11 +436,7 @@ def streamk_matmul_lt(
             CACHE_MODIFIER_B=CACHE_MODIFIER_B,
             QUANTIZED=quantized,
             ALLOW_TF32=torch.backends.cuda.matmul.allow_tf32,
-            num_stages=num_stages,
-            num_warps=num_warps,
-            waves_per_eu=waves_per_eu,
-            matrix_instr_nonkdim=mfmaInstrSize,
-            kpack=kpack,
+            **launch_kwargs,
         )
 
     return c
