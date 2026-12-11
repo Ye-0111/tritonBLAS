@@ -72,7 +72,10 @@ def plot_all(results_dir: Path) -> None:
         ax1.legend()
         ax1.grid(alpha=0.3)
 
-        ax2.boxplot([rel_ana, rel_ora], labels=["Analytical", "Oracle Autotune"])
+        try:
+            ax2.boxplot([rel_ana, rel_ora], tick_labels=["Analytical", "Oracle Autotune"])
+        except TypeError:
+            ax2.boxplot([rel_ana, rel_ora], labels=["Analytical", "Oracle Autotune"])
         ax2.set_ylabel("Relative Throughput vs cuBLASLt (%)")
         ax2.set_title("Exp-2A: Throughput Retention vs cuBLASLt")
         ax2.grid(axis="y", alpha=0.3)

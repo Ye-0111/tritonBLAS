@@ -1,0 +1,49 @@
+{
+  "name": "NVIDIA GeForce RTX 4090",
+  "backend": "cuda",
+  "num_sms": 128,
+  "warp_size": 32,
+  "num_xcds": 1,
+  "max_smem_bytes": 101376,
+  "l2_bytes": 75497472,
+  "bw_dram_gbps": 917.3,
+  "bw_l2_gbps": 4443.12,
+  "l2_latency_ns": 45.0,
+  "dram_latency_ns": 350.0,
+  "max_regs_per_thread": 255,
+  "regs_per_sm": 65536,
+  "tflops_fp32_acc": {
+    "fp16": 159.97,
+    "bf16": 145.1,
+    "fp8": 320.33,
+    "fp32": 51.97,
+    "int8": 330.3
+  },
+  "mi_shapes": {
+    "fp16": [
+      16,
+      8,
+      16
+    ],
+    "bf16": [
+      16,
+      8,
+      16
+    ],
+    "fp8": [
+      16,
+      8,
+      32
+    ],
+    "fp32": [
+      16,
+      8,
+      8
+    ],
+    "int8": [
+      16,
+      8,
+      32
+    ]
+  }
+}

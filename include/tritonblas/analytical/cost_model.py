@@ -129,28 +129,35 @@ def generate_candidate_space(
     """Generate all hardware-feasible candidate configurations."""
     ablation = ablation or AblationFlags()
     mn_pairs = [(64, 64), (64, 128), (128, 64), (128, 128), (128, 256), (256, 128)]
-    k_choices = [32, 64, 128]
-    group_choices = [1, 4, 8]
+    k_choices = [32, 64, 128] if (bytes_a == 1 and bytes_b == 1) else [32, 64]
+    group_choices = [8, 1]
     if num_stages_override is not None:
         stage_choices = [int(num_stages_override)]
     elif hw.backend == "cuda":
-        stage_choices = [2, 3, 4, 5]
+        stage_choices = [2, 3, 4]
     else:
         stage_choices = [2, 3]
-    warp_choices = [4, 8]
 
     candidates: List[CandidateConfig] = []
-    for (bm, bn), bk, gm, stages, warps in itertools.product(
-        mn_pairs, k_choices, group_choices, stage_choices, warp_choices
-    ):
-        smem = estimate_smem_bytes(bm, bn, bk, bytes_a, bytes_b, stages, hw.backend)
-        if smem > hw.max_smem_bytes:
-            continue
-        if ablation.use_register_check:
-            regs = estimate_regs_per_thread(bm, bn, bk, warps, hw.warp_size)
-            if regs > hw.max_regs_per_thread:
+    for bm, bn in mn_pairs:
+        tile_area = bm * bn
+        if tile_area <= 64 * 128:
+            warp_choices = [4]
+        elif tile_area <= 128 * 128:
+            warp_choices = [4, 8]
+        else:
+            warp_choices = [8]
+        for bk, gm, stages, warps in itertools.product(
+            k_choices, group_choices, stage_choices, warp_choices
+        ):
+            smem = estimate_smem_bytes(bm, bn, bk, bytes_a, bytes_b, stages, hw.backend)
+            if smem > hw.max_smem_bytes:
                 continue
-        candidates.append(CandidateConfig(bm, bn, bk, gm, stages, warps))
+            if ablation.use_register_check:
+                regs = estimate_regs_per_thread(bm, bn, bk, warps, hw.warp_size)
+                if regs > hw.max_regs_per_thread:
+                    continue
+            candidates.append(CandidateConfig(bm, bn, bk, gm, stages, warps))
 
     if not candidates:
         candidates.append(CandidateConfig(64, 64, 32, 4, 2, 4))
@@ -250,24 +257,35 @@ def evaluate_candidate(
     n_tiles = nm * nn
     n_sm = max(1, hw.num_sms)
 
-    # Occupancy & instruction alignment efficiency
+    # Occupancy, register/SMEM pressure, and instruction alignment efficiency
     threads_per_cta = cfg.num_warps * hw.warp_size
-    reg_ctas = max(1, int(hw.regs_per_sm // max(1.0, regs_per_thread * threads_per_cta)))
-    smem_ctas = max(1, hw.max_smem_bytes // max(1, smem))
-    active_ctas_per_sm = min(reg_ctas, smem_ctas)
-    occ_penalty = 1.0 if active_ctas_per_sm >= 1 else 1.25
+    total_regs_cta = regs_per_thread * threads_per_cta
+    raw_reg_ctas = hw.regs_per_sm // max(1.0, total_regs_cta)
+    raw_smem_ctas = hw.max_smem_bytes // max(1, smem)
+    active_ctas = max(1, min(int(raw_reg_ctas), int(raw_smem_ctas)))
+
+    smem_util = smem / max(1.0, float(hw.max_smem_bytes))
+    smem_pressure = 1.0 + (0.14 * max(0.0, smem_util - 0.72))
+    reg_util = total_regs_cta / max(1.0, float(hw.regs_per_sm))
+    reg_pressure = 1.0 + (0.25 * max(0.0, reg_util - 0.48))
+
+    if hw.backend == "cuda":
+        warp_eff = 0.92 if (cfg.num_warps >= 8 and cfg.block_m * cfg.block_n <= 16384) else 1.0
+        if cfg.block_m * cfg.block_n >= 32768:
+            warp_eff *= 0.88
+    else:
+        warp_eff = 0.94 if (cfg.block_m * cfg.block_n >= 16384 and cfg.num_warps == 4) else 1.0
+        if cfg.block_m * cfg.block_n <= 4096 and cfg.num_warps == 8:
+            warp_eff *= 0.92
 
     n_inst = math.ceil(cfg.block_m / mi_m) * math.ceil(cfg.block_n / mi_n) * math.ceil(cfg.block_k / mi_k)
     aligned_flops = 2.0 * n_inst * mi_m * mi_n * mi_k
     sm_flops_per_s = (hw.peak_tflops(mi_dtype) * 1e12) / n_sm
-    # Small warp mismatch penalty if tiny block uses 8 warps or huge block uses 4 warps
-    warp_eff = 0.94 if (cfg.block_m * cfg.block_n >= 16384 and cfg.num_warps == 4) else 1.0
-    if cfg.block_m * cfg.block_n <= 4096 and cfg.num_warps == 8:
-        warp_eff *= 0.92
-    t_comp_step_s = (aligned_flops * occ_penalty) / max(1.0, sm_flops_per_s * warp_eff)
+    k_loop_oh_s = 30e-9 if hw.backend == "cuda" else 20e-9
+    t_comp_step_s = (aligned_flops * smem_pressure * reg_pressure) / max(1.0, sm_flops_per_s * warp_eff) + k_loop_oh_s
 
-    # Pipeline latency overlap improves with num_stages (diminishing returns past 4)
-    stage_overlap = min(0.85, 0.45 + 0.14 * max(0, cfg.num_stages - 2))
+    stage_overlap = min(0.80, 0.58 + 0.07 * max(0, cfg.num_stages - 2))
+    occ_lat_scale = 1.0 / math.sqrt(float(active_ctas))
     eff_l2_cap = max(1.0, 0.85 * hw.l2_bytes)
 
     def step_latency_s(n_active: int) -> Tuple[float, float, float]:
@@ -284,9 +302,8 @@ def evaluate_candidate(
         t_l2 = (h_l2 * v_read) / max(1.0, hw.bw_l2_gbps * 1e9)
         t_dram = ((1.0 - h_l2) * v_read) / max(1.0, hw.bw_dram_gbps * 1e9)
         l_eff_s = (h_l2 * hw.l2_latency_ns + (1.0 - h_l2) * hw.dram_latency_ns) * 1e-9
-        # Unhidden memory latency scales down as pipeline stages increase
-        t_mem = max(t_l2, t_dram) + (1.0 - stage_overlap) * l_eff_s
-        t_step = max(t_comp_step_s, t_mem) + 0.15 * min(t_comp_step_s, t_mem)
+        t_mem = max(t_l2, t_dram) + (1.0 - stage_overlap) * occ_lat_scale * l_eff_s
+        t_step = max(t_comp_step_s, t_mem) + 0.12 * min(t_comp_step_s, t_mem)
         return t_step, t_mem, h_l2
 
     def epilogue_s(n_active: int) -> float:
@@ -324,22 +341,34 @@ def evaluate_candidate(
     sk_grid = _compute_safe_sk_grid(n_tiles, nk, cfg.block_m, cfg.block_n, bytes_out, hw)
     sk_us = dp_us
     mode = "persistent"
-    if ablation.use_streamk and (n_tiles % sk_grid != 0 or n_tiles < n_sm):
-        sk_tiles = n_tiles % sk_grid if n_tiles >= sk_grid else n_tiles
-        full_tiles = n_tiles - sk_tiles
-        full_waves = full_tiles // n_sm
-        dp_part_s = full_waves * t_tile_full if full_waves > 0 else 0.0
+    if ablation.use_streamk and (n_tiles % sk_grid != 0 or n_tiles < sk_grid):
+        if n_tiles < sk_grid:
+            sk_tiles = n_tiles
+            full_tiles = 0
+        else:
+            sk_tiles = n_tiles % sk_grid
+            full_tiles = n_tiles - sk_tiles
+        full_waves = full_tiles // max(1, sk_grid)
+        t_step_sk, _, _ = step_latency_s(sk_grid)
+        t_tile_sk = nk * t_step_sk + epilogue_s(sk_grid)
+        dp_part_s = full_waves * t_tile_sk if full_waves > 0 else 0.0
 
         total_sk_iters = sk_tiles * nk
-        iters_per_sm = math.ceil(total_sk_iters / max(1, sk_grid))
-        t_step_sk, _, _ = step_latency_s(sk_grid)
+        iters_per_sm = math.ceil(total_sk_iters / max(1, sk_grid)) if sk_tiles > 0 else 0
         # Cross-SM FP32 partial-sum write (.wt) + spinlock wait + quadrant read (.cv)
         partial_sync_bytes = 2.0 * sk_grid * cfg.block_m * cfg.block_n * 4.0
-        sk_reduce_s = (partial_sync_bytes / max(1.0, hw.bw_l2_gbps * 1e9)) + (1.5e-6 if sk_tiles > 0 else 0.0)
-        sk_part_s = iters_per_sm * t_step_sk + epilogue_s(sk_tiles) + sk_reduce_s
+        sk_sync_base_s = 14e-6 if hw.backend == "cuda" else 5e-6
+        sk_reduce_s = (
+            ((partial_sync_bytes / max(1.0, hw.bw_l2_gbps * 1e9)) + sk_sync_base_s)
+            if sk_tiles > 0
+            else 0.0
+        )
+        sk_part_s = (iters_per_sm * t_step_sk + epilogue_s(sk_tiles) + sk_reduce_s) if sk_tiles > 0 else 0.0
         sk_us = (dp_part_s + sk_part_s + launch_overhead_s + 2e-6) * 1e6
         if sk_us < dp_us * 0.97:
             mode = "streamk"
+    else:
+        sk_us = dp_us + 8.0
 
     total_us = min(dp_us, sk_us) if mode == "streamk" else dp_us
     return ScoreBreakdown(

@@ -20,6 +20,7 @@ if INCLUDE_DIR not in sys.path:
 from benchmarks.nv_eval.common_nv import (  # noqa: E402
     ManualSelector,
     bench_cold_l2,
+    compute_ground_truth_ref,
     make_tensors,
     run_cublas_ref,
     tflops_from_ms,
@@ -149,7 +150,7 @@ def run_exp3b(hw_profile_arg: str, dataset_path: str, out_csv: str, n_repeat: in
         in_dt, out_dt = case["in_dtype"], case["out_dtype"]
         try:
             A, B, C, scaleA, scaleB, is_quant = make_tensors(m, n, k, in_dt, out_dt, case["transA"], case["transB"])
-            ref = run_cublas_ref(A, B, scaleA, scaleB, C.dtype, is_quant)
+            ref = compute_ground_truth_ref(A, B, scaleA, scaleB, C.dtype, is_quant)
             cublas_p50, _, _ = bench_cold_l2(lambda: run_cublas_ref(A, B, scaleA, scaleB, C.dtype, is_quant), n_repeat=n_repeat)
         except Exception as exc:
             print(f"[skip] {in_dt} ({m},{n},{k}) unavailable: {exc}")

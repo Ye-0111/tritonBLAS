@@ -14,8 +14,8 @@ python3 -c "import torch, triton; print('torch:', torch.__version__, 'cuda:', to
 python3 -c "from triton.language.core import _aggregate; print('triton _aggregate: OK')" || echo "triton _aggregate unavailable -> will auto-fallback to persistent_gemm_monolithic"
 
 echo "=== [2/7] Editable Install (no ROCm deps) + Extra Bench Deps ==="
-pip install --no-deps -e .
-pip install -q pyyaml matplotlib pandas
+pip install --no-deps --no-build-isolation -e . || true
+python3 -c "import yaml, matplotlib, numpy; print('Bench deps: OK')" || pip install -q pyyaml matplotlib pandas
 
 echo "=== [3/7] Generate Datasets & Hardware Micro-benchmark Calibration ==="
 python3 datasets/generate_nv_exp_datasets.py

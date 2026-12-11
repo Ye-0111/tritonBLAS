@@ -49,6 +49,46 @@ def _measure_copy_bandwidth_gbps(num_bytes: int, device: "torch.device", n_repea
     return (2.0 * n_elems * 4) / (ms * 1e-3) / 1e9
 
 
+def _measure_l2_read_bandwidth_gbps(num_bytes: int, device: "torch.device", n_repeat: int = 30) -> float:
+    """Measure read-only L2 cache bandwidth via Triton .cg streaming kernel."""
+    try:
+        import torch
+        import triton
+        import triton.language as tl
+
+        is_hip = getattr(torch.version, "hip", None) is not None
+
+        @triton.jit
+        def _l2_read_kernel(x_ptr, out_ptr, n_elems, REPS: tl.constexpr, BLOCK: tl.constexpr, USE_CG: tl.constexpr):
+            pid = tl.program_id(0)
+            base = (pid * BLOCK) % n_elems
+            acc = tl.zeros((BLOCK,), dtype=tl.float32)
+            for r in range(REPS):
+                offs = (base + r * 4096 + tl.arange(0, BLOCK)) % n_elems
+                if USE_CG:
+                    acc += tl.load(x_ptr + offs, cache_modifier=".cg")
+                else:
+                    acc += tl.load(x_ptr + offs)
+            if pid == 0:
+                tl.store(out_ptr, tl.sum(acc, axis=0))
+
+        n_elems = max(4096, num_bytes // 4)
+        x = torch.randn(n_elems, device=device, dtype=torch.float32)
+        out = torch.empty(1, device=device, dtype=torch.float32)
+        reps, block, grid = 32, 1024, 4096
+        total_bytes = grid * block * reps * 4
+        ms = _median_cuda_ms(
+            lambda: _l2_read_kernel[(grid,)](
+                x, out, x.numel(), REPS=reps, BLOCK=block, USE_CG=(not is_hip), num_warps=8
+            ),
+            n_warmup=10,
+            n_repeat=n_repeat,
+        )
+        return total_bytes / (ms * 1e-3) / 1e9
+    except Exception:
+        return _measure_copy_bandwidth_gbps(num_bytes, device, n_repeat=n_repeat)
+
+
 def _measure_gemm_tflops(size: int, dtype_name: str, device: "torch.device") -> float:
     import torch
 
@@ -62,11 +102,16 @@ def _measure_gemm_tflops(size: int, dtype_name: str, device: "torch.device") -> 
         b = torch.randn((n, k), device=device, dtype=torch.float16).to(torch.float8_e4m3fn).t()
         scale_a = torch.ones((), device=device, dtype=torch.float32)
         scale_b = torch.ones((), device=device, dtype=torch.float32)
-        ms = _median_cuda_ms(
-            lambda: torch._scaled_mm(a, b, scale_a=scale_a, scale_b=scale_b, out_dtype=torch.float16),
-            n_warmup=15,
-            n_repeat=40,
-        )
+
+        def _run_fp8():
+            try:
+                return torch._scaled_mm(
+                    a, b, scale_a=scale_a, scale_b=scale_b, out_dtype=torch.float16, use_fast_accum=True
+                )
+            except TypeError:
+                return torch._scaled_mm(a, b, scale_a=scale_a, scale_b=scale_b, out_dtype=torch.float16)
+
+        ms = _median_cuda_ms(_run_fp8, n_warmup=15, n_repeat=40)
         return flops / (ms * 1e-3) / 1e12
 
     dtype_map = {
@@ -94,17 +139,23 @@ def calibrate(device_idx: int = 0, gemm_size: int = 4096) -> HardwareProfile:
     base = HYGON_DCU_64G_PROFILE if is_hip else RTX_4090_PROFILE
 
     l2_bytes = int(getattr(props, "L2_cache_size", 0) or base.l2_bytes)
+    triton_smem = 0
+    try:
+        import triton
+        triton_smem = int(triton.runtime.driver.active.utils.get_device_properties(device_idx).get("max_shared_mem", 0) or 0)
+    except Exception:
+        triton_smem = 0
     smem_optin = int(getattr(props, "max_shared_memory_per_block_optin", 0) or 0)
     smem_std = int(getattr(props, "shared_memory_per_block", 0) or 0)
-    max_smem = smem_optin or smem_std or base.max_smem_bytes
+    max_smem = triton_smem or smem_optin or smem_std or base.max_smem_bytes
 
     # DRAM copy size: at least 4x L2 cache (minimum 256 MB) to bypass L2 completely
     dram_bytes = max(256 * 1024 * 1024, 4 * l2_bytes)
     bw_dram_gbps = round(_measure_copy_bandwidth_gbps(dram_bytes, device, n_repeat=40), 2)
 
-    # L2 copy size: ~1/4 of L2 cache (at least 2 MB) to stay resident inside L2
+    # L2 read size: ~1/4 of L2 cache (at least 2 MB, max 16 MB) to stay resident inside L2
     l2_probe_bytes = max(2 * 1024 * 1024, min(16 * 1024 * 1024, l2_bytes // 4))
-    bw_l2_gbps = round(_measure_copy_bandwidth_gbps(l2_probe_bytes, device, n_repeat=80), 2)
+    bw_l2_gbps = round(_measure_l2_read_bandwidth_gbps(l2_probe_bytes, device, n_repeat=30), 2)
 
     tflops_fp32_acc = dict(base.tflops_fp32_acc)
     for dt in ("fp16", "bf16", "fp32", "fp8"):

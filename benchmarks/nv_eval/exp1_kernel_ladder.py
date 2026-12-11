@@ -157,7 +157,7 @@ def run_exp1(hw_profile_arg: str, datasets: list[str], out_csv: str, n_repeat: i
             ),
             (
                 "V2_persistent",
-                lambda: tritonblas.matmul.persistent_matmul_lt(A, B, C, sel, preamble_cfg, persistent_grid=True),
+                lambda: tritonblas.matmul_lt(A, B, C, sel, preamble_cfg, enable_streamk=False, work_stealing=False),
                 None,
             ),
             (

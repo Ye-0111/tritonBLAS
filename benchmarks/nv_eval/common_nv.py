@@ -125,8 +125,17 @@ def make_tensors(
         C = torch.empty((m, n), device=device, dtype=out_dt)
         return A, B, C, scale_a, scale_b, True
 
-    A = torch.randn((m, k), device=device, dtype=in_dt) if transA == "N" else torch.randn((k, m), device=device, dtype=in_dt).t()
-    B = torch.randn((n, k), device=device, dtype=in_dt).t() if transB == "T" else torch.randn((k, n), device=device, dtype=in_dt)
+    scale = float(k) ** -0.25
+    A = (
+        (torch.randn((m, k), device=device, dtype=in_dt) * scale)
+        if transA == "N"
+        else (torch.randn((k, m), device=device, dtype=in_dt) * scale).t()
+    )
+    B = (
+        (torch.randn((n, k), device=device, dtype=in_dt) * scale).t()
+        if transB == "T"
+        else (torch.randn((k, n), device=device, dtype=in_dt) * scale)
+    )
     C = torch.empty((m, n), device=device, dtype=out_dt)
     return A, B, C, None, None, False
 
@@ -137,13 +146,33 @@ def run_cublas_ref(A, B, scaleA, scaleB, out_dtype, is_quantized: bool):
 
     if not is_quantized:
         return torch.matmul(A, B)
-    return torch._scaled_mm(
-        A,
-        B,
-        scale_a=scaleA[:, None],
-        scale_b=scaleB[None, :],
-        out_dtype=out_dtype,
-    )
+    try:
+        return torch._scaled_mm(
+            A,
+            B,
+            scale_a=scaleA[:, None],
+            scale_b=scaleB[None, :],
+            out_dtype=out_dtype,
+            use_fast_accum=True,
+        )
+    except TypeError:
+        return torch._scaled_mm(
+            A,
+            B,
+            scale_a=scaleA[:, None],
+            scale_b=scaleB[None, :],
+            out_dtype=out_dtype,
+        )
+
+
+def compute_ground_truth_ref(A, B, scaleA, scaleB, out_dtype, is_quantized: bool):
+    """Compute exact FP32-accumulated reference output (handles FP8 scaling accurately)."""
+    import torch
+
+    if not is_quantized:
+        return torch.matmul(A, B)
+    ref_fp32 = torch.matmul(A.float(), B.float()) * (scaleA[:, None] * scaleB[None, :])
+    return ref_fp32.to(out_dtype)
 
 
 def verify_correctness(C, ref, in_dtype_str: str, out_dtype_str: str) -> bool:

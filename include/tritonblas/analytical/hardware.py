@@ -99,7 +99,7 @@ RTX_4090_PROFILE = HardwareProfile(
     max_smem_bytes=101376,  # 99 KB opt-in SMEM per SM on Ada SM89
     l2_bytes=72 * 1024 * 1024,
     bw_dram_gbps=910.0,
-    bw_l2_gbps=3600.0,
+    bw_l2_gbps=4443.0,
     l2_latency_ns=45.0,
     dram_latency_ns=350.0,
     max_regs_per_thread=255,
@@ -238,9 +238,17 @@ def load_hardware_profile(
             is_hip = getattr(torch.version, "hip", None) is not None
             if not is_hip:
                 l2_bytes = getattr(props, "L2_cache_size", 0) or RTX_4090_PROFILE.l2_bytes
+                triton_smem = 0
+                try:
+                    import triton
+                    triton_smem = int(
+                        triton.runtime.driver.active.utils.get_device_properties(idx).get("max_shared_mem", 0) or 0
+                    )
+                except Exception:
+                    triton_smem = 0
                 smem_optin = getattr(props, "max_shared_memory_per_block_optin", 0)
                 smem_std = getattr(props, "shared_memory_per_block", 49152)
-                max_smem = int(smem_optin or smem_std or RTX_4090_PROFILE.max_smem_bytes)
+                max_smem = int(triton_smem or smem_optin or smem_std or RTX_4090_PROFILE.max_smem_bytes)
                 return HardwareProfile(
                     name=props.name,
                     backend="cuda",

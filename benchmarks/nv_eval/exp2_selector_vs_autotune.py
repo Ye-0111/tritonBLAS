@@ -44,11 +44,35 @@ from tritonblas.analytical import (  # noqa: E402
 from tritonblas.analytical.cost_model import _compute_safe_sk_grid  # noqa: E402
 
 
+def _bench_search_probe(fn, reset_fn=None, n_warmup: int = 3, n_repeat: int = 10) -> float:
+    """Fast CUDA-event median latency probe (ms) for internal candidate search."""
+    import torch
+
+    for _ in range(n_warmup):
+        if reset_fn is not None:
+            reset_fn()
+        fn()
+    torch.cuda.synchronize()
+
+    times_ms: List[float] = []
+    for _ in range(n_repeat):
+        if reset_fn is not None:
+            reset_fn()
+        start = torch.cuda.Event(enable_timing=True)
+        end = torch.cuda.Event(enable_timing=True)
+        start.record()
+        fn()
+        end.record()
+        torch.cuda.synchronize()
+        times_ms.append(start.elapsed_time(end))
+    times_ms.sort()
+    return float(times_ms[len(times_ms) // 2])
+
+
 def _run_selector_kernel(A, B, C, sel, preamble_cfg, mode: str) -> None:
     import tritonblas
 
     if mode == "streamk":
-        preamble_cfg.reset(streamk=True, work_stealing=False)
         tritonblas.matmul_lt(A, B, C, sel, preamble_cfg, enable_streamk=True, work_stealing=False)
     else:
         tritonblas.matmul_lt(A, B, C, sel, preamble_cfg, enable_streamk=False, work_stealing=False)
@@ -89,25 +113,27 @@ def run_exp2a(
             lambda: run_cublas_ref(A, B, scaleA, scaleB, C.dtype, is_quant), n_repeat=n_repeat
         )
 
-        # 1. Analytical selector timing (CPU)
-        sel_ana = AnalyticalMatmulSelector(
-            m, n, k, in_dt, in_dt, out_dt, streamk=True, hardware_profile=hw
-        )
-        ana_mode = sel_ana.best_breakdown.mode
-        ana_cfg = sel_ana.best_breakdown.config
-
-        # 2. Build shared candidate pool (persistent + streamk for promising tiles on tail/small shapes)
+        # 1. Build shared candidate pool (persistent + streamk for promising tiles on tail/small shapes)
         pool = generate_candidate_space(hw, b_elem, b_elem)
         if max_candidates > 0:
             pool = pool[:max_candidates]
-            if ana_cfg not in pool:
-                pool.append(ana_cfg)
+
+        # 2. Analytical selector timing (CPU) over the shared candidate pool
+        sel_ana = AnalyticalMatmulSelector(
+            m, n, k, in_dt, in_dt, out_dt, streamk=True, hardware_profile=hw, candidates=pool
+        )
+        ana_mode = sel_ana.best_breakdown.mode
+        ana_cfg = sel_ana.best_breakdown.config
+        if ana_cfg not in pool:
+            pool.append(ana_cfg)
 
         cand_entries: List[Tuple[CandidateConfig, str, int]] = [(c, "persistent", hw.num_sms) for c in pool]
-        # Add Stream-K option for top tile geometry candidates when grid is not wave-aligned
+        # Add Stream-K option for top tile geometry candidates (group_m == 8) when grid is not wave-aligned
         n_sm = hw.num_sms
         seen_sk = set()
         for c in pool:
+            if c.group_m != 8:
+                continue
             nt = ((m + c.block_m - 1) // c.block_m) * ((n + c.block_n - 1) // c.block_n)
             if nt % n_sm != 0 or nt < n_sm:
                 key = (c.block_m, c.block_n, c.block_k, c.group_m, c.num_stages, c.num_warps)
@@ -140,7 +166,7 @@ def run_exp2a(
                 ok = verify_correctness(C, ref, in_dt, out_dt)
                 if not ok:
                     continue
-                p50, _, _ = bench_cold_l2(fn, reset_fn=rst, n_warmup=5, n_repeat=20)
+                p50 = _bench_search_probe(fn, reset_fn=rst, n_warmup=3, n_repeat=10)
                 candidate_rows.append(
                     {
                         "dataset": ds_name,
@@ -268,7 +294,7 @@ def run_exp2b_dynamic(
     dataset_path: str,
     out_csv: str,
     cache_mode: str = "cold",
-    max_candidates: int = 12,
+    max_candidates: int = 24,
 ) -> None:
     """Measure Cold JIT vs Warm JIT first-call latency across 50 unseen dynamic M shapes."""
     if cache_mode == "cold":
@@ -277,13 +303,12 @@ def run_exp2b_dynamic(
 
     import torch
     import triton
-    import tritonblas
     from tritonblas.kernels.persistent_gemm_monolithic import persistent_matmul as mono_matmul
 
     hw = load_hardware_profile(hw_profile_arg)
     cases = load_yaml_dataset(dataset_path)
-    pool = generate_candidate_space(hw, 2, 2)
-    # Build representative autotune config space matching candidate space
+    pool = [c for c in generate_candidate_space(hw, 2, 2) if c.group_m == 8]
+    # Build shared persistent candidate space used by BOTH Analytical and @triton.autotune
     if max_candidates > 0:
         pool = pool[:max_candidates]
     at_configs = [
@@ -310,20 +335,19 @@ def run_exp2b_dynamic(
     ]
     autotuned_kernel = triton.autotune(configs=at_configs, key=["M", "N", "K"], warmup=5, rep=15)(mono_matmul)
 
-    # For Warm JIT mode, pre-compile all configs on a warm dummy size so kernel binaries are cached
+    # For Warm JIT mode, pre-compile all configs on aligned (M=256) and unaligned (M=257) dummy shapes
     if cache_mode == "warm":
-        wa = torch.randn((256, 4096), device="cuda", dtype=torch.bfloat16)
-        wb = torch.randn((4096, 4096), device="cuda", dtype=torch.bfloat16).t()
-        wc = torch.empty((256, 4096), device="cuda", dtype=torch.bfloat16)
-        for cfg in at_configs:
-            mono_matmul[(hw.num_sms,)](
-                wa, wb, wc, None, None, None, 256, 4096, 4096,
-                wa.stride(0), wb.stride(1), wc.stride(0), wc.stride(1), 0,
-                stride_ak=wa.stride(1), stride_bk=wb.stride(0), **cfg.kwargs,
-                num_stages=cfg.num_stages, num_warps=cfg.num_warps,
-            )
-            sel_w = AnalyticalMatmulSelector(256, 4096, 4096, "bf16", "bf16", "bf16", hardware_profile=hw)
-            tritonblas.matmul_lt(wa, wb, wc, sel_w, tritonblas.matmul_preamble(sel_w))
+        for warm_m in (256, 257):
+            wa = torch.randn((warm_m, 4096), device="cuda", dtype=torch.bfloat16)
+            wb = torch.randn((4096, 4096), device="cuda", dtype=torch.bfloat16).t()
+            wc = torch.empty((warm_m, 4096), device="cuda", dtype=torch.bfloat16)
+            for cfg in at_configs:
+                mono_matmul[(hw.num_sms,)](
+                    wa, wb, wc, None, None, None, warm_m, 4096, 4096,
+                    wa.stride(0), wb.stride(1), wc.stride(0), wc.stride(1), 0,
+                    stride_ak=wa.stride(1), stride_bk=wb.stride(0), **cfg.kwargs,
+                    num_stages=cfg.num_stages, num_warps=cfg.num_warps,
+                )
         torch.cuda.synchronize()
         autotuned_kernel.cache.clear()
 
@@ -335,11 +359,31 @@ def run_exp2b_dynamic(
         A, B, C, _, _, _ = make_tensors(m, n, k, case["in_dtype"], case["out_dtype"])
         torch.cuda.synchronize()
 
-        # Analytical first call
+        # Analytical first call on the exact same mono_matmul kernel & pool
         t0 = time.perf_counter()
-        sel = AnalyticalMatmulSelector(m, n, k, A.dtype, B.dtype, C.dtype, streamk=True, hardware_profile=hw)
-        pcfg = tritonblas.matmul_preamble(sel)
-        tritonblas.matmul_lt(A, B, C, sel, pcfg, enable_streamk=sel.recommend_streamk)
+        sel = AnalyticalMatmulSelector(
+            m, n, k, A.dtype, B.dtype, C.dtype, streamk=False, hardware_profile=hw, candidates=pool
+        )
+        mono_matmul[(hw.num_sms,)](
+            A, B, C, None, None, None, m, n, k,
+            A.stride(0), B.stride(1), C.stride(0), C.stride(1), 0,
+            stride_ak=A.stride(1), stride_bk=B.stride(0),
+            BLOCK_SIZE_M=sel.block_m,
+            BLOCK_SIZE_N=sel.block_n,
+            BLOCK_SIZE_K=sel.block_k,
+            GROUP_SIZE_M=sel.group_m,
+            NUM_SMS=hw.num_sms,
+            NUM_XCDS=hw.num_xcds,
+            CHUNK_SIZE=sel.group_m * sel.group_m,
+            BIAS=False,
+            EVEN_K=(k % sel.block_k == 0),
+            CACHE_MODIFIER_A=None,
+            CACHE_MODIFIER_B=None,
+            QUANTIZED=False,
+            ALLOW_TF32=True,
+            num_stages=sel.num_stages,
+            num_warps=sel.num_warps,
+        )
         torch.cuda.synchronize()
         ana_first_ms = (time.perf_counter() - t0) * 1e3
 
